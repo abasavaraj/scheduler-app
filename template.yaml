@@ -1,0 +1,385 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Scheduler Management App
+
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    Timeout: 30
+    MemorySize: 256
+    Environment:
+      Variables:
+        SCHEDULERS_TABLE: !Ref SchedulersTable
+        HISTORY_TABLE: !Ref HistoryTable
+        AUDIT_LOG_TABLE: !Ref AuditLogTable
+        AWS_ACCOUNT_ID: !Ref AWS::AccountId
+        AWS_REGION_NAME: !Ref AWS::Region
+        # Max ms to wait for an async callback before auto-timing-out the job (default 1h)
+        MAX_ASYNC_DURATION_MS: "3600000"
+
+Parameters:
+  Stage:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+
+Resources:
+
+  # ─── Cognito ──────────────────────────────────────────────────────────────
+
+  CognitoUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub scheduler-user-pool-${Stage}
+      AutoVerifiedAttributes: [email]
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+
+  # ─── Cognito User Pool Groups ─────────────────────────────────────────────
+
+  CognitoGroupAdmin:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: admin
+      Description: Full access — create, edit, delete, toggle schedulers
+      UserPoolId: !Ref CognitoUserPool
+      Precedence: 1
+
+  CognitoGroupDeveloper:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: developer
+      Description: Can create, edit and toggle schedulers but cannot delete
+      UserPoolId: !Ref CognitoUserPool
+      Precedence: 2
+
+  CognitoGroupViewer:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: viewer
+      Description: Read-only access — view schedulers and history only
+      UserPoolId: !Ref CognitoUserPool
+      Precedence: 3
+
+  CognitoUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub scheduler-app-client-${Stage}
+      UserPoolId: !Ref CognitoUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+        - ALLOW_USER_PASSWORD_AUTH
+
+  # ─── DynamoDB ─────────────────────────────────────────────────────────────
+
+  SchedulersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub schedulers-${Stage}
+      BillingMode: PAY_PER_REQUEST
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+
+  HistoryTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub scheduler-history-${Stage}
+      BillingMode: PAY_PER_REQUEST
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+        - AttributeName: schedulerId
+          AttributeType: S
+        - AttributeName: triggeredAt
+          AttributeType: S
+      GlobalSecondaryIndexes:
+        - IndexName: schedulerId-index
+          KeySchema:
+            - AttributeName: schedulerId
+              KeyType: HASH
+            - AttributeName: triggeredAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  AuditLogTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub scheduler-audit-log-${Stage}
+      BillingMode: PAY_PER_REQUEST
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+        - AttributeName: schedulerId
+          AttributeType: S
+        - AttributeName: timestamp
+          AttributeType: S
+      GlobalSecondaryIndexes:
+        - IndexName: schedulerId-index
+          KeySchema:
+            - AttributeName: schedulerId
+              KeyType: HASH
+            - AttributeName: timestamp
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      # TTL — items are auto-deleted by DynamoDB after 30 days (no charge)
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  # ─── CloudWatch Log Groups (30-day retention) ─────────────────────────────
+
+  ApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/scheduler-api-${Stage}
+      RetentionInDays: 30
+
+  ExecutorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/scheduler-executor-${Stage}
+      RetentionInDays: 30
+
+  # ─── Lambda: API Handler ──────────────────────────────────────────────────
+
+  SchedulerApiFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: ApiLogGroup
+    Properties:
+      FunctionName: !Sub scheduler-api-${Stage}
+      CodeUri: backend/dist/
+      Handler: handlers/schedulers.handler
+      Environment:
+        Variables:
+          EXECUTOR_FUNCTION_ARN: !GetAtt SchedulerExecutorFunction.Arn
+          CALLBACK_BASE_URL: !Sub https://${SchedulerApi}.execute-api.${AWS::Region}.amazonaws.com/${Stage}
+          CALLBACK_SECRET: !Sub '{{resolve:ssm:/scheduler/${Stage}/callback-secret}}'
+          USER_POOL_ID: !Ref CognitoUserPool
+          AUTH_PROVIDER: cognito
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SchedulersTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref HistoryTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref AuditLogTable
+        # Read-only access to list users and their group memberships (for /users endpoint)
+        - Statement:
+            Effect: Allow
+            Action:
+              - cognito-idp:ListUsers
+              - cognito-idp:AdminListGroupsForUser
+            Resource: !GetAtt CognitoUserPool.Arn
+        - Statement:
+            Effect: Allow
+            Action:
+              - events:PutRule
+              - events:PutTargets
+              - events:DeleteRule
+              - events:RemoveTargets
+              - events:EnableRule
+              - events:DisableRule
+            Resource: !Sub arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/scheduler-*
+        - Statement:
+            Effect: Allow
+            Action: lambda:AddPermission
+            Resource: !GetAtt SchedulerExecutorFunction.Arn
+      Events:
+        ApiProxy:
+          Type: Api
+          Properties:
+            RestApiId: !Ref SchedulerApi
+            Path: /{proxy+}
+            Method: ANY
+        ApiRoot:
+          Type: Api
+          Properties:
+            RestApiId: !Ref SchedulerApi
+            Path: /
+            Method: ANY
+        # Public endpoint — called by the long-running process without Cognito auth
+        AsyncCallback:
+          Type: Api
+          Properties:
+            RestApiId: !Ref SchedulerApi
+            Path: /async-callback/{runId}
+            Method: POST
+            Auth:
+              Authorizer: NONE
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: false
+        Target: es2020
+        EntryPoints:
+          - handlers/schedulers.ts
+
+  # ─── Lambda: Executor ─────────────────────────────────────────────────────
+
+  SchedulerExecutorFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: ExecutorLogGroup
+    Properties:
+      FunctionName: !Sub scheduler-executor-${Stage}
+      CodeUri: backend/dist/
+      Handler: handlers/executor.handler
+      Environment:
+        Variables:
+          CALLBACK_SECRET: !Sub '{{resolve:ssm:/scheduler/${Stage}/callback-secret}}'
+      Policies:
+        # Executor only needs to READ schedulers, not create/update/delete them
+        - Statement:
+            Effect: Allow
+            Action:
+              - dynamodb:GetItem
+            Resource: !GetAtt SchedulersTable.Arn
+        # Executor needs full write access to history
+        - DynamoDBCrudPolicy:
+            TableName: !Ref HistoryTable
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        Minify: false
+        Target: es2020
+        EntryPoints:
+          - handlers/executor.ts
+
+  # EventBridge permission to invoke Executor Lambda
+  ExecutorInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref SchedulerExecutorFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !Sub arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/scheduler-*
+
+  # ─── API Gateway ──────────────────────────────────────────────────────────
+
+  SchedulerApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: !Sub scheduler-api-${Stage}
+      StageName: !Ref Stage
+      Cors:
+        AllowOrigin: "'*'"
+        AllowHeaders: "'Content-Type,Authorization'"
+        AllowMethods: "'GET,POST,PUT,DELETE,OPTIONS'"
+      Auth:
+        DefaultAuthorizer: CognitoAuthorizer
+        Authorizers:
+          CognitoAuthorizer:
+            UserPoolArn: !GetAtt CognitoUserPool.Arn
+
+  # ─── S3 + CloudFront ──────────────────────────────────────────────────────
+
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub scheduler-frontend-${Stage}-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub ${FrontendBucket.Arn}/*
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${CloudFrontDistribution}
+
+  CloudFrontOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub scheduler-oac-${Stage}
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        DefaultRootObject: index.html
+        Origins:
+          - Id: S3Origin
+            DomainName: !GetAtt FrontendBucket.RegionalDomainName
+            OriginAccessControlId: !Ref CloudFrontOAC
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+        DefaultCacheBehavior:
+          TargetOriginId: S3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6  # CachingOptimized
+          AllowedMethods: [GET, HEAD, OPTIONS]
+        CustomErrorResponses:
+          - ErrorCode: 404
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+          - ErrorCode: 403
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+        PriceClass: PriceClass_100
+
+# ─── Outputs ──────────────────────────────────────────────────────────────────
+
+Outputs:
+  ApiUrl:
+    Description: API Gateway endpoint URL
+    Value: !Sub https://${SchedulerApi}.execute-api.${AWS::Region}.amazonaws.com/${Stage}
+    Export:
+      Name: !Sub scheduler-api-url-${Stage}
+
+  CloudFrontUrl:
+    Description: CloudFront distribution URL
+    Value: !Sub https://${CloudFrontDistribution.DomainName}
+    Export:
+      Name: !Sub scheduler-cf-url-${Stage}
+
+  UserPoolId:
+    Description: Cognito User Pool ID
+    Value: !Ref CognitoUserPool
+    Export:
+      Name: !Sub scheduler-user-pool-id-${Stage}
+
+  UserPoolClientId:
+    Description: Cognito User Pool Client ID
+    Value: !Ref CognitoUserPoolClient
+    Export:
+      Name: !Sub scheduler-user-pool-client-id-${Stage}
+
+  FrontendBucketName:
+    Description: S3 bucket for frontend assets
+    Value: !Ref FrontendBucket
+    Export:
+      Name: !Sub scheduler-frontend-bucket-${Stage}

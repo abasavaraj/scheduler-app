@@ -1,0 +1,15 @@
+{
+  "name": "scheduler-app",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "bash dev.sh",
+    "install:all": "cd backend && npm install && cd ../frontend && npm install",
+    "build:backend": "cd backend && npm run build",
+    "build:frontend": "cd frontend && npm run build",
+    "seed": "cd backend && IS_LOCAL=true DYNAMODB_ENDPOINT=http://localhost:8000 SCHEDULERS_TABLE=schedulers HISTORY_TABLE=scheduler_history npx ts-node src/local/seed.ts",
+    "deploy": "bash deploy.sh dev",
+    "deploy:staging": "bash deploy.sh staging",
+    "deploy:prod": "bash deploy.sh prod"
+  }
+}

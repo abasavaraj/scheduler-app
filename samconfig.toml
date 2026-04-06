@@ -1,0 +1,60 @@
+# SAM deployment configuration
+# Usage: sam deploy --config-env dev|staging|prod
+
+[default.global.parameters]
+stack_name = "scheduler-app-dev"
+
+[default.build.parameters]
+cached = true
+parallel = true
+
+# ─── Dev ──────────────────────────────────────────────────────────────────────
+
+[dev.global.parameters]
+stack_name = "scheduler-app-dev"
+
+[dev.build.parameters]
+cached = true
+parallel = true
+
+[dev.deploy.parameters]
+capabilities   = "CAPABILITY_IAM CAPABILITY_NAMED_IAM"
+confirm_changeset  = false
+resolve_s3     = true
+region         = "us-east-1"
+parameter_overrides = "Stage=dev"
+tags           = "Environment=dev Project=scheduler-app"
+
+# ─── Staging ──────────────────────────────────────────────────────────────────
+
+[staging.global.parameters]
+stack_name = "scheduler-app-staging"
+
+[staging.build.parameters]
+cached = true
+parallel = true
+
+[staging.deploy.parameters]
+capabilities   = "CAPABILITY_IAM CAPABILITY_NAMED_IAM"
+confirm_changeset  = true
+resolve_s3     = true
+region         = "us-east-1"
+parameter_overrides = "Stage=staging"
+tags           = "Environment=staging Project=scheduler-app"
+
+# ─── Prod ─────────────────────────────────────────────────────────────────────
+
+[prod.global.parameters]
+stack_name = "scheduler-app-prod"
+
+[prod.build.parameters]
+cached = true
+parallel = true
+
+[prod.deploy.parameters]
+capabilities   = "CAPABILITY_IAM CAPABILITY_NAMED_IAM"
+confirm_changeset  = true
+resolve_s3     = true
+region         = "us-east-1"
+parameter_overrides = "Stage=prod"
+tags           = "Environment=prod Project=scheduler-app"
