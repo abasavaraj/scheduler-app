@@ -1,7 +1,7 @@
 # Scheduler App
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![CI](https://github.com/YOUR_ORG/scheduler-app/actions/workflows/ci.yml/badge.svg)](https://github.com/YOUR_ORG/scheduler-app/actions/workflows/ci.yml)
+[![CI](https://github.com/abasavaraj/scheduler-app/actions/workflows/ci.yml/badge.svg)](https://github.com/abasavaraj/scheduler-app/actions/workflows/ci.yml)
 
 A full-stack app to create, manage, and monitor HTTP API schedulers. Each scheduler fires an HTTP endpoint on a cron schedule with a configurable JSON payload supporting dynamic date variables.
 
@@ -47,7 +47,7 @@ User → CloudFront → S3 (React UI)
 ### Quick Start (single command)
 
 ```bash
-git clone https://github.com/YOUR_ORG/scheduler-app.git
+git clone https://github.com/abasavaraj/scheduler-app.git
 cd scheduler-app
 ./dev.sh
 ```
